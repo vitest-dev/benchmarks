@@ -1,0 +1,13 @@
+name: compare
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "TODO add actual workflow"
