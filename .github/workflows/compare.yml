@@ -1,13 +1,245 @@
 name: compare
 
+# Benchmarks two vitest versions against each other. Each version is either an
+# npm version (5.1.0) or a pkg.pr.new URL of the main package
+# (https://pkg.pr.new/vitest@78fd392); every @vitest/* package follows it, see
+# scripts/set-vitest-version.mjs.
+#
+# Every app runs in its own job, on its own runner, with both versions
+# installed side by side. The versions take turns in rounds, ordered
+# baseline-candidate, candidate-baseline, ... so a slow phase of the shared
+# runner lands on both. The samples of all rounds are pooled per cell.
+
 on:
   workflow_dispatch:
+    inputs:
+      baseline:
+        description: 'Baseline: npm version (5.1.0) or pkg.pr.new URL (https://pkg.pr.new/vitest@78fd392)'
+        required: true
+      candidate:
+        description: 'Candidate: npm version (5.1.0) or pkg.pr.new URL (https://pkg.pr.new/vitest@78fd392)'
+        required: true
+      apps:
+        description: 'Comma-separated apps to run, empty for all'
+        default: ''
+      matrix:
+        description: 'Matrix level'
+        type: choice
+        options: [quick, default, full]
+        default: default
+      rounds:
+        description: 'Rounds per version, alternating with the other version'
+        default: '3'
+      runs:
+        description: 'Timed reps per cell in each round'
+        default: '1'
 
 permissions:
   contents: read
 
 jobs:
-  compare:
+  setup:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      apps: ${{ steps.plan.outputs.apps }}
+      baseline-label: ${{ steps.plan.outputs.baseline-label }}
+      candidate-label: ${{ steps.plan.outputs.candidate-label }}
     steps:
-      - run: echo "TODO add actual workflow"
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+      - id: plan
+        env:
+          BASELINE: ${{ inputs.baseline }}
+          CANDIDATE: ${{ inputs.candidate }}
+          APPS: ${{ inputs.apps }}
+          ROUNDS: ${{ inputs.rounds }}
+          RUNS: ${{ inputs.runs }}
+        run: |
+          node --input-type=module <<'EOF'
+          import { appendFileSync } from 'node:fs'
+          import { resolveSpec } from './scripts/set-vitest-version.mjs'
+          import { APP_NAMES } from './scripts/matrix.mjs'
+
+          const fail = (message) => {
+            console.log(`::error::${message}`)
+            process.exit(1)
+          }
+          for (const name of ['ROUNDS', 'RUNS']) {
+            if (!/^[1-9]\d*$/.test(process.env[name]))
+              fail(`${name.toLowerCase()} must be a positive integer, got "${process.env[name]}"`)
+          }
+          let baseline, candidate
+          try {
+            baseline = resolveSpec(process.env.BASELINE)
+            candidate = resolveSpec(process.env.CANDIDATE)
+          }
+          catch (error) {
+            fail(error.message)
+          }
+          const apps = process.env.APPS.split(',').map(app => app.trim()).filter(Boolean)
+          const unknown = apps.filter(app => !APP_NAMES.includes(app))
+          if (unknown.length > 0)
+            fail(`unknown apps: ${unknown.join(', ')}; known: ${APP_NAMES.join(', ')}`)
+
+          // the column headers of the result tables
+          const label = spec => (spec.kind === 'npm' ? spec.ref : `vitest@${spec.ref}`)
+          let baselineLabel = label(baseline)
+          let candidateLabel = label(candidate)
+          if (baselineLabel === candidateLabel) {
+            baselineLabel += ' (baseline)'
+            candidateLabel += ' (candidate)'
+          }
+          appendFileSync(process.env.GITHUB_OUTPUT, [
+            `apps=${JSON.stringify(apps.length > 0 ? apps : APP_NAMES)}`,
+            `baseline-label=${baselineLabel}`,
+            `candidate-label=${candidateLabel}`,
+          ].join('\n') + '\n')
+          EOF
+
+  bench:
+    needs: setup
+    name: bench (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        app: ${{ fromJSON(needs.setup.outputs.apps) }}
+    env:
+      APP: ${{ matrix.app }}
+      MATRIX: ${{ inputs.matrix }}
+      ROUNDS: ${{ inputs.rounds }}
+      RUNS: ${{ inputs.runs }}
+    steps:
+      # one copy of the workspace per version, so both stay installed and the
+      # rounds can alternate without reinstalling
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: baseline
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          path: candidate
+      - uses: pnpm/action-setup@41ff72655975bd51cab0327fa583b6e92b6d3061 # v4.2.0
+        with:
+          package_json_file: baseline/package.json
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: baseline/pnpm-lock.yaml
+
+      - name: Install baseline
+        working-directory: baseline
+        env:
+          VERSION: ${{ inputs.baseline }}
+        run: |
+          node scripts/set-vitest-version.mjs "$VERSION"
+          pnpm install --no-frozen-lockfile
+          node scripts/set-vitest-version.mjs --verify
+      - name: Install candidate
+        working-directory: candidate
+        env:
+          VERSION: ${{ inputs.candidate }}
+        run: |
+          node scripts/set-vitest-version.mjs "$VERSION"
+          pnpm install --no-frozen-lockfile
+          node scripts/set-vitest-version.mjs --verify
+
+      - name: Install Chromium
+        working-directory: baseline
+        run: |
+          # both workspaces pin the same playwright, so one install serves both
+          if node --input-type=module -e "
+            import { cellsFor } from './scripts/matrix.mjs'
+            process.exit(cellsFor(process.env.APP, process.env.MATRIX).some(cell => cell.pool === 'browser') ? 0 : 1)
+          "; then
+            pnpm --dir "apps/$APP" exec playwright install --with-deps chromium
+          else
+            echo "no browser cells for $APP"
+          fi
+
+      - name: Generate sources
+        run: |
+          node baseline/scripts/generate.mjs "$APP"
+          node candidate/scripts/generate.mjs "$APP"
+
+      - name: Bench
+        run: |
+          failed=0
+          for round in $(seq 1 "$ROUNDS"); do
+            if [ $((round % 2)) -eq 1 ]; then order="baseline candidate"; else order="candidate baseline"; fi
+            for side in $order; do
+              echo "::group::round $round/$ROUNDS: $side"
+              node "$side/scripts/bench.mjs" --apps "$APP" --matrix "$MATRIX" --runs "$RUNS" --label "round-$round" || failed=1
+              echo "::endgroup::"
+            done
+          done
+          echo "failed=$failed" >> "$GITHUB_ENV"
+
+      - name: Merge rounds
+        if: always()
+        env:
+          BASELINE_LABEL: ${{ needs.setup.outputs.baseline-label }}
+          CANDIDATE_LABEL: ${{ needs.setup.outputs.candidate-label }}
+        run: |
+          mkdir -p out
+          node baseline/scripts/merge-results.mjs --label "$BASELINE_LABEL" --out "out/baseline-$APP.json" baseline/results/round-*.json
+          node baseline/scripts/merge-results.mjs --label "$CANDIDATE_LABEL" --out "out/candidate-$APP.json" candidate/results/round-*.json
+          node baseline/scripts/render-results.mjs "out/baseline-$APP.json" "out/candidate-$APP.json" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: results-${{ matrix.app }}
+          path: out/
+          if-no-files-found: ignore
+      - name: Fail on failed cells
+        if: env.failed == '1'
+        run: |
+          echo "::error::some cells failed, see the Bench step"
+          exit 1
+
+  report:
+    needs: [setup, bench]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: results-*
+          merge-multiple: true
+          path: out
+      - name: Render
+        env:
+          BASELINE: ${{ inputs.baseline }}
+          CANDIDATE: ${{ inputs.candidate }}
+          BASELINE_LABEL: ${{ needs.setup.outputs.baseline-label }}
+          CANDIDATE_LABEL: ${{ needs.setup.outputs.candidate-label }}
+          MATRIX: ${{ inputs.matrix }}
+          ROUNDS: ${{ inputs.rounds }}
+          RUNS: ${{ inputs.runs }}
+        run: |
+          node scripts/merge-results.mjs --label "$BASELINE_LABEL" --out results/baseline.json out/baseline-*.json
+          node scripts/merge-results.mjs --label "$CANDIDATE_LABEL" --out results/candidate.json out/candidate-*.json
+          {
+            echo "## vitest $BASELINE_LABEL vs $CANDIDATE_LABEL"
+            echo
+            echo "- baseline: \`$BASELINE\` (vitest $(node -p "require('./results/baseline.json').meta.vitestVersion"))"
+            echo "- candidate: \`$CANDIDATE\` (vitest $(node -p "require('./results/candidate.json').meta.vitestVersion"))"
+            echo "- matrix \`$MATRIX\`, $ROUNDS rounds × $RUNS reps per version, median of the pooled samples"
+            echo "- every app ran on its own runner, so compare within an app, not across apps"
+            echo
+            node scripts/render-results.mjs results/baseline.json results/candidate.json
+          } > results/report.md
+          cat results/report.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: report
+          path: results/
