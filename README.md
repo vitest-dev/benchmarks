@@ -46,6 +46,22 @@ pnpm bench --label branch                   # picks up the linked build, prints 
 
 Run `pnpm build` in the vitest repository before measuring, because the link points at `dist/`. The linked build resolves `vite` from the vitest repository, not from the pin in this workspace, so check that both versions match before comparing Vite-sensitive cells. To return to the pinned release, remove the overrides and the symlink and run `pnpm install` again.
 
+### Comparing two versions in CI
+
+The `compare` workflow (Actions → compare → Run workflow) benchmarks two vitest versions against each other. Each version is an npm version such as `5.1.0` or a pkg.pr.new URL of the main package such as `https://pkg.pr.new/vitest@78fd392`. Every `@vitest/*` package follows: an npm version is used for all of them, and the commit from the URL is reused for each package, for example `https://pkg.pr.new/@vitest/coverage-v8@78fd392`.
+
+Each app runs in its own job with both versions installed side by side. The versions take turns in rounds (baseline, candidate, then candidate, baseline, ...), so a slow phase of the shared runner lands on both. Each cell's samples from all rounds are pooled, and the tables report their median. With the defaults of 3 rounds × 1 rep, each cell has 3 samples per version, as in the tables below. The job summary and the `report` artifact hold the tables. GitHub-hosted runners are noisier than a quiet local machine, so read a change of a few percent as noise. Every app runs on a different runner, so compare versions within an app, not across apps.
+
+The same version switch works locally:
+
+```sh
+node scripts/set-vitest-version.mjs https://pkg.pr.new/vitest@78fd392   # or 5.1.0
+pnpm install --no-frozen-lockfile
+node scripts/set-vitest-version.mjs --verify   # fails if any vitest package resolved to two copies
+```
+
+It writes pnpm overrides to `pnpm-workspace.yaml`, so do not commit the result. Run `git checkout pnpm-workspace.yaml pnpm-lock.yaml && pnpm install` to return to the pinned release.
+
 ### `bench` options
 
 | option | values | default |

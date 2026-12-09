@@ -98,6 +98,10 @@ function runOnce(appDir, bin, cell, mode) {
   }
   delete env.NODE_COMPILE_CACHE
   delete env.NODE_DISABLE_COMPILE_CACHE
+  // vitest adds its github-actions reporter on GitHub runners; it writes a
+  // test summary to the job summary on every run and its work is not part
+  // of what is measured
+  delete env.GITHUB_ACTIONS
   env.BENCH_POOL = cell.pool
   env.BENCH_ENV = cell.env
   env.BENCH_ISOLATE = String(cell.isolate)
